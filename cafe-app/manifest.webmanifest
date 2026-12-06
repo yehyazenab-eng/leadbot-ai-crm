@@ -1,0 +1,11 @@
+{
+  "name": "וואן סטופ – מלאי ועלות מנות",
+  "short_name": "וואן סטופ",
+  "lang": "he",
+  "dir": "rtl",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#3a2216",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
