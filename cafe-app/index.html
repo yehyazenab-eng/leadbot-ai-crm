@@ -124,6 +124,9 @@ dialog::backdrop{background:#0008}
 #toast.on{transform:none;visibility:visible}
 #toast button{background:transparent;border:1px solid currentColor;color:inherit;border-radius:10px;min-height:40px;padding:0 12px;cursor:pointer}
 #copybox{width:100%;min-height:120px;font:inherit;border:1px solid var(--line);border-radius:10px;padding:8px;background:var(--card)}
+.gate{background:var(--tombg);border:1px solid var(--tom);border-radius:14px;padding:14px 16px;margin-bottom:14px}
+.gate b{display:block;font-size:1.1rem;margin-bottom:4px}
+.gate a{color:inherit;font-weight:700}
 .note{font-size:.85rem;color:var(--soft);margin-top:18px}
 .orow .oc{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .wk{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:10px;margin-bottom:14px}
@@ -172,6 +175,7 @@ dialog::backdrop{background:#0008}
  <a href="#log" data-tab="log">יומן ופחת</a>
 </div></nav>
 <main id="main" class="wrap" tabindex="-1">
+ <div class="gate" id="gate" role="alert" hidden></div>
  <section id="v-stock">
   <div class="bar">
    <input class="search" id="q" type="search" placeholder="חיפוש מוצר…" aria-label="חיפוש מוצר">
@@ -366,7 +370,8 @@ function put(col,id,obj,delay=0){if(obj)S[col][id]=obj;else delete S[col][id];re
  if(!db){saveLocal();return}const k=col+'/'+id;queue.set(k,{col,id,obj});clearTimeout(timers[k]);timers[k]=setTimeout(()=>flush(k),delay)}
 async function flush(k){if(flying[k]||!queue.has(k))return;const w=queue.get(k);queue.delete(k);flying[k]=1;setSync('שומר…');
  try{const ref=db.collection(w.col).doc(w.id);if(w.obj)await ref.set(JSON.parse(JSON.stringify(w.obj)));else await ref.delete();setSync('נשמר ומסונכרן')}
- catch(e){setSync('השמירה נכשלה');toast(e&&e.code==='quota_exceeded'?'אין מקום לשמור עוד נתונים. מחקו פריטים או תמונות ישנים.':e&&e.code==='invalid_argument'?'אין לכם הרשאה לשנות את הנתונים בעמוד הזה.':'השמירה נכשלה, נסו שוב.')}
+ catch(e){setSync('השמירה נכשלה');if(e&&e.code==='invalid_argument'){readOnly();queue.clear();Object.keys(snapData).forEach(c=>S[c]={...snapData[c]});render()}
+  else toast(e&&e.code==='quota_exceeded'?'אין מקום לשמור עוד נתונים. מחקו פריטים או תמונות ישנים.':'השמירה נכשלה, נסו שוב.')}
  flying[k]=0;if(queue.has(k))flush(k)}
 function logEv(type,id,it,delta,extra={}){if(!it)return;const k=dayKey(),doc=S.log[k]||{d:k,entries:[]},en=[...(doc.entries||[])],now=Date.now(),last=en[en.length-1];
  if(type==='count'&&last&&last.type==='count'&&last.item===id&&now-last.t<120000){const d=r2(last.delta+delta);if(d)en[en.length-1]={...last,delta:d,qty:num(it.qty),t:now};else en.pop()}
@@ -396,6 +401,7 @@ function renderStock(){const q=$('#q').value.trim(),its=Object.entries(S.items);
  $('#cats').innerHTML=['הכל',...used].map(c=>`<button class="chip" aria-pressed="${c===cat}" data-cat="${esc(c)}">${esc(c)}</button>`).join('');
  const list=its.filter(([,i])=>(cat==='הכל'||i.cat===cat)&&(!q||String(i.name).includes(q)||String(i.sup||'').includes(q)))
   .sort((a,b)=>(isLow(b[1])-isLow(a[1]))||CATS.indexOf(a[1].cat)-CATS.indexOf(b[1].cat)||String(a[1].name).localeCompare(String(b[1].name),'he'));
+ if(!its.length&&loading){$('#list').innerHTML='<div class="empty">טוען את המלאי…</div>';return}
  if(!its.length){$('#list').innerHTML='<div class="empty"><p><b>עוד אין מוצרים.</b></p><p>לחצו "+ מוצר חדש", צלמו את המוצר ורשמו כמה יש.</p></div>';return}
  if(!list.length){$('#list').innerHTML='<div class="empty">לא נמצא מוצר בשם הזה.</div>';return}
  $('#list').innerHTML=list.map(([id,i])=>{const q=num(i.qty),low=isLow(i),n=esc(i.name);
@@ -557,16 +563,23 @@ const sizes=[16,18,20];function applyFs(){document.documentElement.style.setProp
 $('#fsz').onclick=()=>{prefs.fs=((prefs.fs||0)+1)%3;savePrefs();applyFs()};
 
 /* ---------- start: this device first, then the shared store when the page is hosted with one ---------- */
-if(!loadLocal())seed();applyFs();route();render();
-(async()=>{if(!window.claude||typeof window.claude.use!=='function')return;
- try{db=await window.claude.use('db')}catch(e){db=null}if(!db)return;
+function gate(h){const g=$('#gate');g.innerHTML=h;g.hidden=false}
+function readOnly(){gate('<b>יש לך הרשאת צפייה בלבד</b>אפשר לראות את המלאי אבל לא לשנות אותו. בעל האפליקציה צריך להזמין אותך במייל בתפריט השיתוף (Share) עם הרשאת עריכה.')}
+/* inside Claude the shared store is the only source: never show this device's sample data there */
+const hosted=!!(window.claude&&typeof window.claude.use==='function');let loading=hosted;const snapData={};
+if(hosted){setSync('טוען…')}else if(!loadLocal())seed();
+applyFs();route();render();
+(async()=>{if(!hosted)return;
+ try{db=await window.claude.use('db')}catch(e){db=null}
+ if(!db){loading=false;setSync('לא מחובר');render();
+  gate('<b>צריך להתחבר כדי לראות את המלאי</b>המלאי של וואן סטופ שמור בחשבון. התחברו לחשבון Claude (אפשר בחינם) ב-<a href="https://claude.ai/login" target="_blank" rel="noopener">claude.ai</a>, ואז פתחו שוב את הקישור לאפליקציה באותו דפדפן.');return}
  try{assets=await window.claude.use('assets')}catch(e){assets=null}
  S={items:{},recipes:{},log:{}};render();setSync('טוען נתונים…');
  const timer=setTimeout(()=>setSync('אין חיבור כרגע, הנתונים אולי לא עדכניים'),10000);
- const sub=(col,qr)=>(qr||db.collection(col)).onSnapshot(snap=>{const next={};snap.docs.forEach(d=>{next[d.id]=d.data()});
+ const sub=(col,qr)=>(qr||db.collection(col)).onSnapshot(snap=>{const next={};snap.docs.forEach(d=>{next[d.id]=d.data()});snapData[col]={...next};loading=false;
    queue.forEach(w=>{if(w.col===col){if(w.obj)next[w.id]=w.obj;else delete next[w.id]}});S[col]=next;
    if(!snap.metadata.fromCache){clearTimeout(timer);setSync('מסונכרן לכל הצוות')}render()},
-  e=>{clearTimeout(timer);setSync('אין חיבור לנתונים המשותפים')});
+  e=>{clearTimeout(timer);loading=false;setSync('אין חיבור לנתונים המשותפים');render()});
  sub('items');sub('recipes');sub('log',db.collection('log').orderBy('d','desc').limit(31))})();
 }
 </script>
