@@ -64,6 +64,8 @@ main{padding-block:18px 90px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,390px),1fr));gap:10px}
 .item{display:grid;grid-template-columns:84px minmax(0,1fr) auto;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:10px}
 .item.low{border-color:var(--tom);background:var(--tombg)}
+.item.flash{animation:fl 2.4s ease-out}
+@keyframes fl{0%,40%{box-shadow:0 0 0 3px var(--crema)}100%{box-shadow:0 0 0 0 transparent}}
 .ph{width:84px;height:84px;border-radius:12px;border:0;padding:0;overflow:hidden;cursor:pointer;background:var(--line);display:grid;place-items:center;color:var(--soft);font-size:.75rem}
 .ph img{width:100%;height:100%;object-fit:cover;display:block}
 .ph svg{width:30px;height:30px}
@@ -318,7 +320,8 @@ const PL={'ארגז':'ארגזים','יחידה':'יחידות','חבילה':'ח
 const DEC=['ק"ג','ליטר'];
 const LS='onestop-v1',LSP='onestop-prefs';
 const ICON='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>';
-let S={items:{},recipes:{},log:{}},db=null,assets=null,cat='הכל',editId=null,editRid=null,draftPhoto=undefined;
+let openQty=0,flashIds=new Set(),S={items:{},recipes:{},log:{}},db=null,assets=null,cat='הכל',editId=null,editRid=null,draftPhoto=undefined;
+const DEV=(()=>{try{let d=localStorage.getItem('onestop-dev');if(!d){d=Math.random().toString(36).slice(2,10);localStorage.setItem('onestop-dev',d)}return d}catch(e){return Math.random().toString(36).slice(2,10)}})();
 const prefs=(()=>{try{return JSON.parse(localStorage.getItem(LSP))||{}}catch(e){return{}}})();
 const savePrefs=()=>{try{localStorage.setItem(LSP,JSON.stringify(prefs))}catch(e){}};
 const nis=n=>'₪'+(Math.round(n*100)/100).toLocaleString('he-IL',{minimumFractionDigits:n%1?2:0,maximumFractionDigits:2});
@@ -365,19 +368,41 @@ function loadLocal(){try{const d=JSON.parse(localStorage.getItem(LS));if(d&&d.it
 function saveLocal(){if(db)return;Object.keys(S.log).sort().slice(0,-60).forEach(k=>delete S.log[k]);try{localStorage.setItem(LS,JSON.stringify(S))}catch(e){toast('השמירה במכשיר נכשלה. ייתכן שהזיכרון מלא: נסו להסיר כמה תמונות.')}}
 
 /* writes: one at a time per document, bursts of +/- coalesced */
+/* writes: an ordered queue per document. Stock changes travel as +/- amounts and are applied
+   on top of the latest saved count under a short lock, so two people changing the same item never erase each other. */
 const queue=new Map(),timers={},flying={};
-function put(col,id,obj,delay=0){if(obj)S[col][id]=obj;else delete S[col][id];render();
- if(!db){saveLocal();return}const k=col+'/'+id;queue.set(k,{col,id,obj});clearTimeout(timers[k]);timers[k]=setTimeout(()=>flush(k),delay)}
-async function flush(k){if(flying[k]||!queue.has(k))return;const w=queue.get(k);queue.delete(k);flying[k]=1;setSync('שומר…');
- try{const ref=db.collection(w.col).doc(w.id);if(w.obj)await ref.set(JSON.parse(JSON.stringify(w.obj)));else await ref.delete();setSync('נשמר ומסונכרן')}
- catch(e){setSync('השמירה נכשלה');if(e&&e.code==='invalid_argument'){readOnly();queue.clear();Object.keys(snapData).forEach(c=>S[c]={...snapData[c]});render()}
-  else toast(e&&e.code==='quota_exceeded'?'אין מקום לשמור עוד נתונים. מחקו פריטים או תמונות ישנים.':'השמירה נכשלה, נסו שוב.')}
+function put(col,id,obj,delay=0){if(obj)S[col][id]=obj;else delete S[col][id];render();if(!db){saveLocal();return}enqueue(col,id,obj?{mode:'set',obj}:{mode:'del'},delay)}
+function patchItem(id,patch,delay=0){const it=S.items[id];if(!it)return;S.items[id]={...it,...patch};render();if(!db){saveLocal();return}enqueue('items',id,{mode:'patch',patch:{...patch}},delay)}
+function addQty(id,delta,delay=0){const it=S.items[id];if(!it||!delta)return;S.items[id]={...it,qty:Math.max(0,r2(num(it.qty)+delta)),t:Date.now()};render();if(!db){saveLocal();return}enqueue('items',id,{mode:'delta',delta},delay)}
+function enqueue(col,id,op,delay){const k=col+'/'+id,L=queue.get(k)||[],last=L[L.length-1];
+ if(op.mode==='set'||op.mode==='del')L.splice(0,L.length,op);
+ else if(last&&last.mode==='delta'&&op.mode==='delta')last.delta=r2(last.delta+op.delta);
+ else if(last&&last.mode==='patch'&&op.mode==='patch')Object.assign(last.patch,op.patch);
+ else L.push(op);
+ queue.set(k,L);clearTimeout(timers[k]);timers[k]=setTimeout(()=>flush(k),delay)}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+async function lock(ref){for(let i=0;i<15;i++){try{const r=await ref.acquire({holder:DEV,ttlMs:1000});if(r.acquired)return}catch(e){if(e&&e.code==='invalid_argument')throw e;return}await wait(250+Math.random()*400)}}
+async function apply(col,id,op){const ref=db.collection(col).doc(id);
+ if(op.mode==='set')return ref.set(JSON.parse(JSON.stringify(op.obj)));
+ if(op.mode==='del')return ref.delete();
+ if(op.mode==='delta')await lock(ref);
+ const snap=await ref.get();if(!snap.exists)return;
+ if(op.mode==='patch')return ref.update(JSON.parse(JSON.stringify(op.patch)));
+ return ref.update({qty:Math.max(0,r2(num(snap.data().qty)+op.delta)),t:Date.now()})}
+async function flush(k){if(flying[k])return;const L=queue.get(k);if(!L||!L.length){queue.delete(k);return}
+ const op=L.shift();if(!L.length)queue.delete(k);flying[k]=1;setSync('שומר…');const i=k.indexOf('/');
+ try{await apply(k.slice(0,i),k.slice(i+1),op);setSync(liveMsg())}
+ catch(e){if(e&&e.code==='unavailable'){await wait(800+Math.random()*800);const L2=queue.get(k)||[];L2.unshift(op);queue.set(k,L2)}
+  else{setSync('השמירה נכשלה');if(e&&e.code==='invalid_argument'){readOnly();queue.clear();Object.keys(snapData).forEach(c=>S[c]={...snapData[c]});render()}
+  else toast(e&&e.code==='quota_exceeded'?'אין מקום לשמור עוד נתונים. מחקו פריטים או תמונות ישנים.':'השמירה נכשלה, נסו שוב.')}}
  flying[k]=0;if(queue.has(k))flush(k)}
-function logEv(type,id,it,delta,extra={}){if(!it)return;const k=dayKey(),doc=S.log[k]||{d:k,entries:[]},en=[...(doc.entries||[])],now=Date.now(),last=en[en.length-1];
+let lastSync=0;
+const liveMsg=()=>'מסונכרן בלייב'+(lastSync?' · '+new Date(lastSync).toLocaleTimeString('he-IL',{hour:'2-digit',minute:'2-digit'}):'');
+function logEv(type,id,it,delta,extra={}){if(!it)return;const dk=dayKey(),k=dk+'_'+DEV,doc=S.log[k]||{d:dk,entries:[]},en=[...(doc.entries||[])],now=Date.now(),last=en[en.length-1];
  if(type==='count'&&last&&last.type==='count'&&last.item===id&&now-last.t<120000){const d=r2(last.delta+delta);if(d)en[en.length-1]={...last,delta:d,qty:num(it.qty),t:now};else en.pop()}
  else if(delta||type==='del'||type==='add')en.push({t:now,type,item:id,name:it.name,unit:it.unit,delta:r2(delta),qty:num(it.qty),price:num(it.price),...extra});
  if(en.length>500)en.splice(0,en.length-500);
- put('log',k,{d:k,entries:en},1500)}
+ put('log',k,{d:dk,dev:DEV,entries:en},1500)}
 function allEv(){return Object.values(S.log).flatMap(d=>Array.isArray(d.entries)?d.entries:[]).filter(e=>e&&e.t)}
 function setSync(t){$('#sync').textContent=t}
 
@@ -405,7 +430,7 @@ function renderStock(){const q=$('#q').value.trim(),its=Object.entries(S.items);
  if(!its.length){$('#list').innerHTML='<div class="empty"><p><b>עוד אין מוצרים.</b></p><p>לחצו "+ מוצר חדש", צלמו את המוצר ורשמו כמה יש.</p></div>';return}
  if(!list.length){$('#list').innerHTML='<div class="empty">לא נמצא מוצר בשם הזה.</div>';return}
  $('#list').innerHTML=list.map(([id,i])=>{const q=num(i.qty),low=isLow(i),n=esc(i.name);
-  return`<article class="item${low?' low':''}" data-id="${esc(id)}">
+  return`<article class="item${low?' low':''}${flashIds.has(id)?' flash':''}" data-id="${esc(id)}">
   <button class="ph" data-act="photo" aria-label="צילום ${n}">${photoHTML(i)}</button>
   <div><button class="nm" data-act="edit" aria-label="עריכת ${n}">${n}</button>
    <div class="meta">${i.price?nis(num(i.price))+' ל'+esc(i.unit):'אין מחיר'}${i.sup?' · '+esc(i.sup):''}</div>
@@ -449,7 +474,8 @@ function renderLog(){const ev=allEv(),wk=Date.now()-7*864e5,w7=ev.filter(e=>e.ty
   <div><b>על מה הכי הרבה פחת</b>${top.length?top.map(([n,c])=>`<div class="wbar"><span>${esc(n)}</span><i style="width:${Math.max(4,c/mx*100)}%"></i><span>${nis(c)}</span></div>`).join(''):'<p class="meta" style="margin:6px 0 0">אין פחת השבוע. כל הכבוד!</p>'}</div>`;
  const F=[['all','הכל'],['waste','פחת'],['recv','קבלת סחורה'],['count','ספירות']];
  $('#lfilt').innerHTML=F.map(([k,l])=>`<button class="chip" data-lf="${k}" aria-pressed="${k===lfilt}">${l}</button>`).join('');
- const days=Object.values(S.log).filter(d=>d&&d.d&&Array.isArray(d.entries)).sort((a,b)=>a.d<b.d?1:-1).slice(0,14);
+ const byDay={};Object.values(S.log).forEach(doc=>{if(!doc||!doc.d||!Array.isArray(doc.entries))return;const g=byDay[doc.d]??={d:doc.d,sample:false,entries:[]};g.entries.push(...doc.entries);if(doc.sample)g.sample=true});
+ const days=Object.values(byDay).map(g=>({...g,entries:g.entries.filter(e=>e&&e.t).sort((a,b)=>a.t-b.t)})).sort((a,b)=>a.d<b.d?1:-1).slice(0,14);
  const html=days.map(d=>{const en=d.entries.filter(e=>lfilt==='all'||e.type===lfilt||(lfilt==='count'&&(e.type==='add'||e.type==='del'))).slice().reverse();if(!en.length)return'';
   const [yy,mm,dd]=d.d.split('-').map(Number),dt=new Date(yy,mm-1,dd),lbl=d.d===dayKey()?'היום':d.d===dayKey(Date.now()-864e5)?'אתמול':dt.toLocaleDateString('he-IL',{weekday:'long',day:'numeric',month:'numeric'});
   return`<div class="day"><h3>${esc(lbl)}${d.sample?' <span class="tag sm">דוגמה</span>':''}</h3><ul>${en.map(e=>{const dl=num(e.delta),tp=TYPES[e.type]?e.type:'count';
@@ -471,11 +497,11 @@ let quickPhotoId=null;const qp=document.createElement('input');qp.type='file';qp
 qp.onchange=async()=>{const f=qp.files[0];qp.value='';if(!f||!quickPhotoId||!S.items[quickPhotoId])return;const p=await toPhoto(f);if(p)put('items',quickPhotoId,{...S.items[quickPhotoId],photo:p,t:Date.now()});};
 $('#list').addEventListener('click',e=>{const b=e.target.closest('[data-act]'),card=e.target.closest('[data-id]');if(!b||!card)return;const id=card.dataset.id,it=S.items[id];if(!it)return;
  const a=b.dataset.act,st=DEC.includes(it.unit)?.5:1;
- if(a==='inc'||a==='dec'){const q=Math.max(0,Math.round((num(it.qty)+(a==='inc'?st:-st))*100)/100);const ni={...it,qty:q,t:Date.now()};put('items',id,ni,700);logEv('count',id,ni,q-num(it.qty));
+ if(a==='inc'||a==='dec'){const q=Math.max(0,Math.round((num(it.qty)+(a==='inc'?st:-st))*100)/100);const dl=r2(q-num(it.qty));if(!dl)return;addQty(id,dl,700);logEv('count',id,S.items[id],dl);
   const inp=document.querySelector(`[data-id="${CSS.escape(id)}"] [data-act=${a}]`);inp&&inp.focus()}
  else if(a==='edit')openItem(id);
  else if(a==='photo'){if(safeSrc(it.photo))openItem(id);else{quickPhotoId=id;qp.click()}}});
-$('#list').addEventListener('change',e=>{const i=e.target.closest('[data-act=set]');if(!i)return;const id=i.closest('[data-id]').dataset.id,it=S.items[id];if(!it)return;const ni={...it,qty:Math.max(0,num(i.value)),t:Date.now()};put('items',id,ni);logEv('count',id,ni,ni.qty-num(it.qty))});
+$('#list').addEventListener('change',e=>{const i=e.target.closest('[data-act=set]');if(!i)return;const id=i.closest('[data-id]').dataset.id,it=S.items[id];if(!it)return;const v=Math.max(0,num(i.value)),dl=r2(v-num(it.qty));if(!dl)return;patchItem(id,{qty:v,t:Date.now()});logEv('count',id,S.items[id],dl)});
 document.addEventListener('click',e=>{if(e.target.id==='clr')clearSamples()});
 function clearSamples(){const old=JSON.parse(JSON.stringify(S));
  Object.entries(S.items).forEach(([id,i])=>{if(i.sample)put('items',id,null);else if(i.est){const n={...i};delete n.est;put('items',id,n)}});
@@ -495,7 +521,7 @@ const opts=(arr,v)=>arr.map(x=>`<option${x===v?' selected':''}>${esc(x)}</option
 function showPh(){const s=safeSrc(draftPhoto);$('#f-ph').innerHTML=s?`<img src="${esc(s)}" alt="">`:ICON;$('#f-rmph').hidden=!s}
 function openItem(id){editId=id||null;const i=id?S.items[id]:{name:'',cat:cat!=='הכל'?cat:'ירקות',unit:'ק"ג',qty:0,min:0,price:'',per:1000,use:'גרם',sup:''};
  $('#di-t').textContent=id?'עריכת מוצר':'מוצר חדש';$('#f-name').value=i.name;$('#f-cat').innerHTML=opts(CATS,i.cat);$('#f-unit').innerHTML=opts(UNITS,i.unit);
- $('#f-use').innerHTML=opts(USE,i.use||i.unit);$('#f-qty').value=num(i.qty);$('#f-min').value=num(i.min);$('#f-price').value=i.price===''?'':num(i.price);$('#f-per').value=num(i.per)||1;$('#f-sup').value=i.sup||'';
+ $('#f-use').innerHTML=opts(USE,i.use||i.unit);$('#f-qty').value=num(i.qty);openQty=num(i.qty);$('#f-min').value=num(i.min);$('#f-price').value=i.price===''?'':num(i.price);$('#f-per').value=num(i.per)||1;$('#f-sup').value=i.sup||'';
  $('#sups').innerHTML=[...new Set(Object.values(S.items).map(x=>x.sup).filter(Boolean))].map(s=>`<option value="${esc(s)}">`).join('');
  draftPhoto=i.photo||'';showPh();$('#f-del').hidden=!id;$('#f-wbtn').hidden=!id;$('#dlg-item').showModal();if(!id)$('#f-name').focus()}
 $('#f-unit').onchange=()=>{const u=$('#f-unit').value;if(u==='ק"ג'){$('#f-use').value='גרם';$('#f-per').value=1000}else if(u==='ליטר'){$('#f-use').value='מ"ל';$('#f-per').value=1000}};
@@ -506,7 +532,9 @@ $('#f-item').onsubmit=e=>{e.preventDefault();const name=$('#f-name').value.trim(
  const it={...old,name,cat:$('#f-cat').value,unit:$('#f-unit').value,qty:Math.max(0,num($('#f-qty').value)),min:Math.max(0,num($('#f-min').value)),price,
   per:num($('#f-per').value)||1,use:$('#f-use').value,sup:$('#f-sup').value.trim(),photo:draftPhoto||'',t:Date.now()};
  if(old.est&&price!==num(old.price))delete it.est;
- const id=editId||uid();put('items',id,it);if(!editId)logEv('add',id,it,it.qty);else if(it.qty!==num(old.qty))logEv('count',id,it,it.qty-num(old.qty));$('#dlg-item').close();toast(editId?'המוצר עודכן':'המוצר נוסף למלאי')};
+ if(!editId){const id=uid();put('items',id,it);logEv('add',id,it,it.qty)}
+ else{const pt={name:it.name,cat:it.cat,unit:it.unit,min:it.min,price:it.price,per:it.per,use:it.use,sup:it.sup,photo:it.photo,t:it.t};if(old.est&&!it.est)pt.est=false;
+  const dl=r2(it.qty-openQty);if(dl)pt.qty=it.qty;patchItem(editId,pt);if(dl)logEv('count',editId,S.items[editId],dl)}$('#dlg-item').close();toast(editId?'המוצר עודכן':'המוצר נוסף למלאי')};
 $('#f-del').onclick=()=>{const id=editId,old=S.items[id];if(!old)return;$('#dlg-item').close();put('items',id,null);logEv('del',id,old,0);toast(`"${old.name}" נמחק`,()=>put('items',id,old))};
 $('#add').onclick=()=>openItem(null);
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
@@ -514,8 +542,7 @@ document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('di
 /* ---------- orders ---------- */
 $('#orders').addEventListener('input',e=>{const i=e.target.closest('[data-oq]');if(!i)return;orderQ[i.dataset.oq]=Math.max(0,num(i.value));
  const box=i.closest('[data-sup]'),a=box.querySelector('[data-wa]');a.href='https://wa.me/?text='+encodeURIComponent(orderText(box.dataset.sup))});
-function receive(id){const it=S.items[id];if(!it)return 0;const v=num(orderQ[id]??sugg(it));if(!(v>0))return 0;const ni={...it,qty:r2(num(it.qty)+v),t:Date.now()};
- put('items',id,ni);logEv('recv',id,ni,v,{cost:r2(v*num(it.price))});delete orderQ[id];return v}
+function receive(id){const it=S.items[id];if(!it)return 0;const v=num(orderQ[id]??sugg(it));if(!(v>0))return 0;addQty(id,v);logEv('recv',id,S.items[id],v,{cost:r2(v*num(it.price))});delete orderQ[id];return v}
 $('#orders').addEventListener('click',async e=>{const rb=e.target.closest('[data-recv]'),ra=e.target.closest('[data-recvall]');
  if(rb){const it=S.items[rb.dataset.recv],v=receive(rb.dataset.recv);if(v)toast(`נוסף למלאי: ${fmtQ(v)} ${uName(it.unit,v)} ${it.name}`);return}
  if(ra){const ids=Object.entries(S.items).filter(([,i])=>isLow(i)&&(i.sup||'ללא ספק')===ra.dataset.recvall).map(([id])=>id);let n=0;ids.forEach(id=>{if(receive(id))n++});if(n)toast(`${n} מוצרים נוספו למלאי מההזמנה`);return}
@@ -555,7 +582,7 @@ $('#w-item').onchange=wCalc;$('#w-amt').oninput=wCalc;
 $('#f-wbtn').onclick=()=>{const id=editId;$('#dlg-item').close();openWaste(id)};
 $('#addw').onclick=()=>openWaste(null);
 $('#f-waste').onsubmit=e=>{e.preventDefault();const id=$('#w-item').value,it=S.items[id],a=num($('#w-amt').value);if(!it||!(a>0)){$('#w-amt').focus();return}
- const ni={...it,qty:Math.max(0,r2(num(it.qty)-a)),t:Date.now()};put('items',id,ni);logEv('waste',id,ni,-a,{reason:$('#w-reason').value,cost:r2(a*num(it.price))});
+ addQty(id,-a);logEv('waste',id,S.items[id],-a,{reason:$('#w-reason').value,cost:r2(a*num(it.price))});
  $('#dlg-waste').close();toast(`נרשם פחת: ${fmtQ(a)} ${uName(it.unit,a)} ${it.name} (${nis(a*num(it.price))})`)};
 
 /* ---------- text size ---------- */
@@ -576,11 +603,23 @@ applyFs();route();render();
  try{assets=await window.claude.use('assets')}catch(e){assets=null}
  S={items:{},recipes:{},log:{}};render();setSync('טוען נתונים…');
  const timer=setTimeout(()=>setSync('אין חיבור כרגע, הנתונים אולי לא עדכניים'),10000);
- const sub=(col,qr)=>(qr||db.collection(col)).onSnapshot(snap=>{const next={};snap.docs.forEach(d=>{next[d.id]=d.data()});snapData[col]={...next};loading=false;
-   queue.forEach(w=>{if(w.col===col){if(w.obj)next[w.id]=w.obj;else delete next[w.id]}});S[col]=next;
-   if(!snap.metadata.fromCache){clearTimeout(timer);setSync('מסונכרן לכל הצוות')}render()},
-  e=>{clearTimeout(timer);loading=false;setSync('אין חיבור לנתונים המשותפים');render()});
- sub('items');sub('recipes');sub('log',db.collection('log').orderBy('d','desc').limit(31))})();
+ const Q={items:db.collection('items'),recipes:db.collection('recipes'),log:db.collection('log').orderBy('d','desc').limit(120)};
+ let first={items:1,recipes:1,log:1};
+ const onData=(col,snap)=>{const next={};snap.docs.forEach(d=>{next[d.id]=d.data()});snapData[col]={...next};loading=false;
+  const changed=[];
+  if(col==='items'&&!first.items)Object.entries(next).forEach(([id,d])=>{const o=S.items[id];if(o&&!queue.has('items/'+id)&&!flying['items/'+id]&&(num(o.qty)!==num(d.qty)||o.name!==d.name||num(o.price)!==num(d.price)))changed.push(id)});
+  queue.forEach((L,k)=>{const i=k.indexOf('/');if(k.slice(0,i)!==col)return;const id=k.slice(i+1);if(L[L.length-1].mode==='del')delete next[id];else if(S[col][id])next[id]=S[col][id]});
+  Object.keys(flying).forEach(k=>{const i=k.indexOf('/');if(flying[k]&&k.slice(0,i)===col&&S[col][k.slice(i+1)])next[k.slice(i+1)]=S[col][k.slice(i+1)]});
+  S[col]=next;first[col]=0;
+  if(changed.length){changed.forEach(id=>flashIds.add(id));setTimeout(()=>{changed.forEach(id=>flashIds.delete(id));renderStock()},2600);
+   if(changed.length<=3)toast('עודכן עכשיו: '+changed.map(id=>{const d=next[id];return d.name+' '+fmtQ(num(d.qty))+' '+uName(d.unit,num(d.qty))}).join(', '))}
+  if(!snap.metadata||!snap.metadata.fromCache){clearTimeout(timer);lastSync=Date.now();setSync(liveMsg())}render()};
+ Object.entries(Q).forEach(([col,q])=>q.onSnapshot(sn=>onData(col,sn),e=>{clearTimeout(timer);loading=false;setSync('אין חיבור לנתונים המשותפים');render()}));
+ /* belt and braces: re-read everything every 5 minutes and whenever the app comes back to the screen */
+ const check=async()=>{for(const [col,q] of Object.entries(Q)){try{onData(col,await q.get())}catch(e){}}};
+ setInterval(check,5*60*1000);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)check()});
+})();
 }
 </script>
 </body>
