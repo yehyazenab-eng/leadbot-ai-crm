@@ -122,6 +122,8 @@ dialog::backdrop{background:#0008}
 .sum{background:var(--card);border-radius:12px;padding:12px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;text-align:center}
 .sum b{display:block;font-size:1.3rem;white-space:nowrap}
 .sum span{font-size:.8rem;color:var(--soft)}
+.ro .step button,.ro #add,.ro #addr,.ro #addw,.ro [data-recv],.ro [data-recvall],.ro #clr,.ro .df .pri,.ro .df .dan,.ro #f-wbtn,.ro .phbtns{display:none!important}
+.gate .btn{margin-top:8px}
 #toast{position:fixed;inset-inline:12px;bottom:16px;margin-inline:auto;max-width:520px;background:var(--ink);color:var(--bg);border-radius:14px;padding:12px 16px;display:flex;gap:12px;align-items:center;justify-content:space-between;z-index:20;transform:translateY(150%);visibility:hidden;transition:transform .25s,visibility .25s}
 #toast.on{transform:none;visibility:visible}
 #toast button{background:transparent;border:1px solid currentColor;color:inherit;border-radius:10px;min-height:40px;padding:0 12px;cursor:pointer}
@@ -389,20 +391,32 @@ async function apply(col,id,op){const ref=db.collection(col).doc(id);
  const snap=await ref.get();if(!snap.exists)return;
  if(op.mode==='patch')return ref.update(JSON.parse(JSON.stringify(op.patch)));
  return ref.update({qty:Math.max(0,r2(num(snap.data().qty)+op.delta)),t:Date.now()})}
+const recent={};let failed=0;
 async function flush(k){if(flying[k])return;const L=queue.get(k);if(!L||!L.length){queue.delete(k);return}
  const op=L.shift();if(!L.length)queue.delete(k);flying[k]=1;setSync('שומר…');const i=k.indexOf('/');
- try{await apply(k.slice(0,i),k.slice(i+1),op);setSync(liveMsg())}
- catch(e){if(e&&e.code==='unavailable'){await wait(800+Math.random()*800);const L2=queue.get(k)||[];L2.unshift(op);queue.set(k,L2)}
-  else{setSync('השמירה נכשלה');if(e&&e.code==='invalid_argument'){readOnly();queue.clear();Object.keys(snapData).forEach(c=>S[c]={...snapData[c]});render()}
-  else toast(e&&e.code==='quota_exceeded'?'אין מקום לשמור עוד נתונים. מחקו פריטים או תמונות ישנים.':'השמירה נכשלה, נסו שוב.')}}
- flying[k]=0;if(queue.has(k))flush(k)}
+ let ok=false;
+ for(let tr=0;tr<4&&!ok;tr++){try{await apply(k.slice(0,i),k.slice(i+1),op);ok=true}
+  catch(e){const c=e&&e.code;
+   if(c==='unavailable'||c==='resource_exhausted'){await wait(700*(tr+1)+Math.random()*500);continue}
+   flying[k]=0;
+   if(c==='invalid_argument'||c==='not_granted'||c==='revoked'){readOnly();queue.clear();Object.keys(snapData).forEach(c2=>S[c2]={...snapData[c2]});render();return}
+   if(c==='quota_exceeded'){saveFail('אין מקום לשמור עוד נתונים. מחקו פריטים או תמונות ישנים.',k,op);return}
+   saveFail('השינוי לא נשמר.',k,op);return}}
+ flying[k]=0;
+ if(ok){recent[k]=Date.now();failed=0;$('#gate').dataset.kind==='fail'&&hideGate();setSync(queue.size?'שומר…':'✓ נשמר · '+liveMsg())}
+ else saveFail('אין חיבור לשמירה כרגע.',k,op);
+ if(queue.has(k))flush(k)}
+/* a failed change is kept and shown, never silently dropped: the person can retry it */
+function saveFail(msg,k,op){const L=queue.get(k)||[];L.unshift(op);queue.set(k,L);clearTimeout(timers[k]);failed++;setSync('לא נשמר');
+ gate('<b>'+esc(msg)+'</b>השינויים שלך עדיין על המסך אבל לא נשמרו לכולם. בדקו שיש אינטרנט ולחצו "נסו שוב".<br><button class="btn pri" id="retry">נסו שוב</button>','fail')}
+document.addEventListener('click',e=>{if(e.target.id==='retry'){hideGate();[...queue.keys()].forEach(k=>flush(k))}});
 let lastSync=0;
 const liveMsg=()=>'מסונכרן בלייב'+(lastSync?' · '+new Date(lastSync).toLocaleTimeString('he-IL',{hour:'2-digit',minute:'2-digit'}):'');
 function logEv(type,id,it,delta,extra={}){if(!it)return;const dk=dayKey(),k=dk+'_'+DEV,doc=S.log[k]||{d:dk,entries:[]},en=[...(doc.entries||[])],now=Date.now(),last=en[en.length-1];
  if(type==='count'&&last&&last.type==='count'&&last.item===id&&now-last.t<120000){const d=r2(last.delta+delta);if(d)en[en.length-1]={...last,delta:d,qty:num(it.qty),t:now};else en.pop()}
  else if(delta||type==='del'||type==='add')en.push({t:now,type,item:id,name:it.name,unit:it.unit,delta:r2(delta),qty:num(it.qty),price:num(it.price),...extra});
  if(en.length>500)en.splice(0,en.length-500);
- put('log',k,{d:dk,dev:DEV,entries:en},1500)}
+ put('log',k,{d:dk,dev:DEV,t:now,entries:en},1500)}
 function allEv(){return Object.values(S.log).flatMap(d=>Array.isArray(d.entries)?d.entries:[]).filter(e=>e&&e.t)}
 function setSync(t){$('#sync').textContent=t}
 
@@ -421,7 +435,8 @@ function renderFigs(){const its=Object.values(S.items);
  const smp=its.some(i=>i.sample||i.est)||Object.values(S.recipes).some(r=>r.sample)||Object.values(S.log).some(d=>d.sample);
  $('#note').innerHTML=smp?'הנתונים המסומנים "דוגמה" ו"מחיר משוער" הם להמחשה: עדכנו לפי החשבוניות שלכם או מחקו. <button class="btn" id="clr" style="min-height:40px;margin-inline-start:6px">מחיקת כל הדוגמאות</button>':''}
 function photoHTML(it){const s=safeSrc(it.photo);return s?`<img src="${esc(s)}" alt="">`:ICON+'<span>צילום</span>'}
-function renderStock(){const q=$('#q').value.trim(),its=Object.entries(S.items);
+let stockLater=false;
+function renderStock(){const ae=document.activeElement;if(ae&&ae.matches&&ae.matches('#list .qty')){stockLater=true;return}stockLater=false;const q=$('#q').value.trim(),its=Object.entries(S.items);
  const used=CATS.filter(c=>its.some(([,i])=>i.cat===c));
  $('#cats').innerHTML=['הכל',...used].map(c=>`<button class="chip" aria-pressed="${c===cat}" data-cat="${esc(c)}">${esc(c)}</button>`).join('');
  const list=its.filter(([,i])=>(cat==='הכל'||i.cat===cat)&&(!q||String(i.name).includes(q)||String(i.sup||'').includes(q)))
@@ -537,6 +552,7 @@ $('#f-item').onsubmit=e=>{e.preventDefault();const name=$('#f-name').value.trim(
   const dl=r2(it.qty-openQty);if(dl)pt.qty=it.qty;patchItem(editId,pt);if(dl)logEv('count',editId,S.items[editId],dl)}$('#dlg-item').close();toast(editId?'המוצר עודכן':'המוצר נוסף למלאי')};
 $('#f-del').onclick=()=>{const id=editId,old=S.items[id];if(!old)return;$('#dlg-item').close();put('items',id,null);logEv('del',id,old,0);toast(`"${old.name}" נמחק`,()=>put('items',id,old))};
 $('#add').onclick=()=>openItem(null);
+$('#list').addEventListener('focusout',()=>setTimeout(()=>{if(stockLater)renderStock()},0));
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 
 /* ---------- orders ---------- */
@@ -590,8 +606,9 @@ const sizes=[16,18,20];function applyFs(){document.documentElement.style.setProp
 $('#fsz').onclick=()=>{prefs.fs=((prefs.fs||0)+1)%3;savePrefs();applyFs()};
 
 /* ---------- start: this device first, then the shared store when the page is hosted with one ---------- */
-function gate(h){const g=$('#gate');g.innerHTML=h;g.hidden=false}
-function readOnly(){gate('<b>יש לך הרשאת צפייה בלבד</b>אפשר לראות את המלאי אבל לא לשנות אותו. בעל האפליקציה צריך להזמין אותך במייל בתפריט השיתוף (Share) עם הרשאת עריכה.')}
+function gate(h,kind){const g=$('#gate');g.innerHTML=h;g.hidden=false;g.dataset.kind=kind||''}
+function hideGate(){const g=$('#gate');g.hidden=true;g.dataset.kind=''}
+function readOnly(){document.body.classList.add('ro');gate('<b>יש לך הרשאת צפייה בלבד</b>אפשר לראות את המלאי אבל לא לשנות אותו. בעל האפליקציה צריך להזמין אותך במייל בתפריט השיתוף (Share) עם הרשאת עריכה.')}
 /* inside Claude the shared store is the only source: never show this device's sample data there */
 const hosted=!!(window.claude&&typeof window.claude.use==='function');let loading=hosted;const snapData={};
 if(hosted){setSync('טוען…')}else if(!loadLocal())seed();
@@ -601,6 +618,7 @@ applyFs();route();render();
  if(!db){loading=false;setSync('לא מחובר');render();
   gate('<b>צריך להתחבר כדי לראות את המלאי</b>המלאי של וואן סטופ שמור בחשבון. התחברו לחשבון Claude (אפשר בחינם) ב-<a href="https://claude.ai/login" target="_blank" rel="noopener">claude.ai</a>, ואז פתחו שוב את הקישור לאפליקציה באותו דפדפן.');return}
  try{assets=await window.claude.use('assets')}catch(e){assets=null}
+ try{const u=await window.claude.use('user');if(u&&(await u.can('data.write'))===false)readOnly()}catch(e){}
  S={items:{},recipes:{},log:{}};render();setSync('טוען נתונים…');
  const timer=setTimeout(()=>setSync('אין חיבור כרגע, הנתונים אולי לא עדכניים'),10000);
  const Q={items:db.collection('items'),recipes:db.collection('recipes'),log:db.collection('log').orderBy('d','desc').limit(120)};
@@ -609,6 +627,8 @@ applyFs();route();render();
   const changed=[];
   if(col==='items'&&!first.items)Object.entries(next).forEach(([id,d])=>{const o=S.items[id];if(o&&!queue.has('items/'+id)&&!flying['items/'+id]&&(num(o.qty)!==num(d.qty)||o.name!==d.name||num(o.price)!==num(d.price)))changed.push(id)});
   queue.forEach((L,k)=>{const i=k.indexOf('/');if(k.slice(0,i)!==col)return;const id=k.slice(i+1);if(L[L.length-1].mode==='del')delete next[id];else if(S[col][id])next[id]=S[col][id]});
+  Object.entries(recent).forEach(([k,at])=>{const i=k.indexOf('/');if(k.slice(0,i)!==col)return;const id=k.slice(i+1),loc=S[col][id],srv=next[id];
+   if(Date.now()-at>20000){delete recent[k];return}if(loc&&srv&&num(srv.t)<num(loc.t))next[id]=loc});
   Object.keys(flying).forEach(k=>{const i=k.indexOf('/');if(flying[k]&&k.slice(0,i)===col&&S[col][k.slice(i+1)])next[k.slice(i+1)]=S[col][k.slice(i+1)]});
   S[col]=next;first[col]=0;
   if(changed.length){changed.forEach(id=>flashIds.add(id));setTimeout(()=>{changed.forEach(id=>flashIds.delete(id));renderStock()},2600);
